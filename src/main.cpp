@@ -5,13 +5,15 @@
 
 #include "AudioManager.h"
 #include "SpeechClient.h"
+#include "LedManager.h"
+#include "SpeakerManager.h"
 
 // =============================================
 // WIFI CONFIGURATION
 // =============================================
 
-const char* WIFI_SSID = "LOCK_IN";
-const char* WIFI_PASSWORD = "yasayasetuju";
+const char* WIFI_SSID = "El";
+const char* WIFI_PASSWORD = "segampang";
 
 const unsigned long WIFI_TIMEOUT = 20000;
 
@@ -21,6 +23,8 @@ const unsigned long WIFI_TIMEOUT = 20000;
 
 AudioManager audioManager;
 SpeechClient speechClient;
+LedManager ledManager;
+SpeakerManager speakerManager;
 
 // =============================================
 // CONNECT WIFI
@@ -104,6 +108,11 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
 
+    ledManager.begin();
+    ledManager.setState(LedManager::STATE_IDLE);
+
+    speakerManager.begin();
+
     Serial.println();
     Serial.println("================================");
     Serial.println(" ESP32-S3 SPEECH RECOGNITION");
@@ -174,6 +183,12 @@ void setup() {
 void loop() {
 
     // =========================================
+    // 0. UPDATE LED (non-blocking, tanpa delay)
+    // =========================================
+
+    ledManager.update();
+
+    // =========================================
     // 1. CHECK WIFI
     // =========================================
 
@@ -181,6 +196,8 @@ void loop() {
 
         Serial.println();
         Serial.println("WiFi disconnected!");
+
+        ledManager.setState(LedManager::STATE_ERROR);
 
         if (!connectWiFi()) {
 
@@ -192,6 +209,8 @@ void loop() {
 
         // Buang buffer lama setelah koneksi pulih
         audioManager.reset();
+
+        ledManager.setState(LedManager::STATE_IDLE);
 
         Serial.println("Listening for voice...");
     }
@@ -210,6 +229,7 @@ void loop() {
 
     if (audioManager.isRecording()) {
         // Audio sedang direkam.
+        ledManager.setState(LedManager::STATE_LISTENING);
         return;
     }
 
@@ -218,12 +238,20 @@ void loop() {
     // =========================================
 
     if (!audioManager.isReady()) {
+
+        // Rekaman dibatalkan (mis. "Speech too short") atau belum ada
+        // rekaman yang siap. Kembalikan LED ke IDLE (biru statis).
+        if (!audioManager.isRecording()) {
+            ledManager.setState(LedManager::STATE_IDLE);
+        }
         return;
     }
 
     // =========================================
     // 5. SEND AUDIO TO SERVER
     // =========================================
+
+    ledManager.setState(LedManager::STATE_PROCESSING);
 
     Serial.println();
     Serial.println("================================");
@@ -238,25 +266,82 @@ void loop() {
     Serial.println();
     Serial.println("Uploading audio to server...");
 
-    bool uploadResult = speechClient.send(
+    String text;
+    String reply;
+    bool hasAudio = false;
+    String audioUrl;
+    SpeechClient::SendResult result = speechClient.send(
         audioManager.getWavData(),
-        audioManager.getWavSize()
+        audioManager.getWavSize(),
+        text,
+        reply,
+        hasAudio,
+        audioUrl
     );
 
     // =========================================
     // 6. HANDLE RESPONSE
     // =========================================
 
-    if (uploadResult) {
+    switch (result) {
+        case SpeechClient::SendResult::SuccessReply:
+            Serial.println();
+            Serial.println("==========================");
+            Serial.println(" SPEECH RECOGNITION");
+            Serial.println("==========================");
 
-        Serial.println();
-        Serial.println("Transcription completed!");
+            Serial.println(text);
 
-    } else {
+            if (reply.length() > 0) {
+                Serial.print("Reply: ");
+                Serial.println(reply);
+            }
 
-        Serial.println();
-        Serial.println("Transcription failed or empty!");
+            Serial.println("==========================");
 
+            if (hasAudio && audioUrl.length() > 0) {
+
+                // Server mengirimkan audio balasan: nyalakan speaker,
+                // jeda mikrofon selama pemutaran untuk mencegah echo loop.
+                ledManager.setState(LedManager::STATE_SPEAKING);
+
+                Serial.println();
+                Serial.println("Memutar audio balasan dari server...");
+                Serial.printf("URL: %s\n", audioUrl.c_str());
+
+                speakerManager.playFromUrl(
+                    audioUrl.c_str(),
+                    speechClient.deviceToken
+                );
+
+                Serial.println("Selesai memutar audio balasan.");
+
+                // Setelah selesai memutar, kembali ke IDLE atau REPLY_BLINK.
+                ledManager.setState(LedManager::STATE_IDLE);
+
+                // Baru reset mikrofon setelah speaker selesai,
+                // agar suara speaker tidak ditangkap mikrofon (anti echo).
+                audioManager.reset();
+
+            } else {
+
+                // Tidak ada audio balasan: perilaku LED lama.
+                ledManager.setState(LedManager::STATE_REPLY_BLINK);
+            }
+            break;
+
+        case SpeechClient::SendResult::Ignored:
+            Serial.println();
+            Serial.println("Server mengabaikan (noise/bukan perintah).");
+            ledManager.setState(LedManager::STATE_IDLE);
+            break;
+
+        case SpeechClient::SendResult::Error:
+        default:
+            Serial.println();
+            Serial.println("Transcription failed or HTTP error!");
+            ledManager.setState(LedManager::STATE_ERROR);
+            break;
     }
 
     // =========================================

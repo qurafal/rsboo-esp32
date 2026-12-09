@@ -11,23 +11,43 @@ class SpeechClient {
 
 public:
 
+    // Hasil pengiriman ke server agar pemanggil bisa membedakan
+    // 3 kasus: reply valid, diabaikan (noise), atau gagal/error.
+    enum class SendResult {
+        SuccessReply, // "success": true dan "ignored" false/tidak ada -> STATE_REPLY_BLINK
+        Ignored,      // "ignored": true -> kembali STATE_IDLE tanpa berkedip
+        Error         // Wi-Fi putus / HTTP error / JSON gagal -> STATE_ERROR
+    };
+
     // GANTI IP INI DENGAN IPv4 LAPTOP KAMU
     const char* serverURL =
-        "http://192.168.1.17:8000/transcribe";
+        "http://10.45.21.32:8000/transcribe";
 
     const char* deviceToken =
         "esp32-local-token";
 
-    bool send(uint8_t* audio, size_t audioSize) {
+    SendResult send(
+        uint8_t* audio,
+        size_t audioSize,
+        String& outText,
+        String& outReply,
+        bool& outHasAudio,
+        String& outAudioUrl
+    ) {
+
+        outText = "";
+        outReply = "";
+        outHasAudio = false;
+        outAudioUrl = "";
 
         if (WiFi.status() != WL_CONNECTED) {
             Serial.println("WiFi not connected!");
-            return false;
+            return SendResult::Error;
         }
 
         if (audio == nullptr || audioSize == 0) {
             Serial.println("Invalid audio data!");
-            return false;
+            return SendResult::Error;
         }
 
         Serial.println();
@@ -44,7 +64,7 @@ public:
 
         if (!http.begin(client, serverURL)) {
             Serial.println("HTTP begin failed!");
-            return false;
+            return SendResult::Error;
         }
 
         http.addHeader("Content-Type", "audio/wav");
@@ -54,8 +74,6 @@ public:
         Serial.println(serverURL);
 
         int statusCode = http.POST(audio, audioSize);
-
-        bool success = false;
 
         if (statusCode > 0) {
 
@@ -78,9 +96,35 @@ public:
                     bool serverSuccess =
                         doc["success"] | false;
 
+                    bool ignored =
+                        doc["ignored"] | false;
+
                     const char* transcript =
                         doc["text"] | "";
 
+                    const char* serverReply =
+                        doc["reply"] | "";
+
+                    bool hasAudio =
+                        doc["has_audio"] | false;
+
+                    const char* audioUrl =
+                        doc["audio_url"] | "";
+
+                    outText = transcript;
+                    outReply = serverReply;
+                    outHasAudio = hasAudio;
+                    outAudioUrl = audioUrl;
+
+                    // Server mengabaikan karena noise -> tidak berkedip.
+                    if (ignored) {
+                        Serial.println();
+                        Serial.println("Server mengabaikan (noise/bukan perintah).");
+                        http.end();
+                        return SendResult::Ignored;
+                    }
+
+                    // Reply valid.
                     if (serverSuccess && strlen(transcript) > 0) {
 
                         Serial.println();
@@ -90,9 +134,15 @@ public:
 
                         Serial.println(transcript);
 
+                        if (strlen(serverReply) > 0) {
+                            Serial.print("Reply: ");
+                            Serial.println(serverReply);
+                        }
+
                         Serial.println("==========================");
 
-                        success = true;
+                        http.end();
+                        return SendResult::SuccessReply;
                     }
                     else {
                         Serial.println("Transcription returned empty text or failed!");
@@ -119,7 +169,7 @@ public:
 
         http.end();
 
-        return success;
+        return SendResult::Error;
     }
 };
 

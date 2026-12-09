@@ -21,10 +21,10 @@ public:
     static constexpr int FRAME_SIZE = 320;       // 20 ms
     static constexpr int PREBUFFER_SIZE = 4800;  // 300 ms
 
-    static constexpr int SILENCE_FRAMES = 75;    // 1.5 s
+    static constexpr int SILENCE_FRAMES = 80;    // 1.6 s
     static constexpr int MIN_SPEECH_FRAMES = 25; // 500 ms
 
-    static constexpr int MAX_RECORD_SECONDS = 4;
+    static constexpr int MAX_RECORD_SECONDS = 20;
 
     static constexpr int WAV_HEADER_SIZE = 44;
 
@@ -56,29 +56,23 @@ public:
                 size_t bufferSize =
             WAV_HEADER_SIZE + MAX_SAMPLES * sizeof(int16_t);
 
-        // Prioritaskan PSRAM
-        if (psramFound()) {
+        // Buffer ~640 KB (>100 KB): paksa PSRAM (SPIRAM) agar heap internal
+        // tidak habis. Jika PSRAM tidak tersedia, alokasi gagal sengaja.
+        if (!psramFound()) {
 
-            audioBuffer = (uint8_t*)heap_caps_malloc(
-                bufferSize,
-                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
-            );
+            Serial.println("PSRAM tidak ditemukan! Buffer 20 detik membutuhkan PSRAM.");
+            return false;
 
         }
 
-        // Jika PSRAM tidak tersedia atau alokasi gagal,
-        // gunakan RAM internal
-        if (audioBuffer == nullptr) {
-
-            audioBuffer = (uint8_t*)heap_caps_malloc(
-                bufferSize,
-                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
-            );
-        }
+        audioBuffer = (uint8_t*)heap_caps_malloc(
+            bufferSize,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+        );
 
         if (audioBuffer == nullptr) {
 
-            Serial.println("Audio buffer allocation failed!");
+            Serial.println("PSRAM buffer allocation failed!");
 
             Serial.printf(
                 "Requested: %u bytes\n",
@@ -257,8 +251,8 @@ public:
             );
 
             float threshold = max(
-                450.0f,
-                noiseFloor * 3.0f
+                800.0f,
+                noiseFloor * 4.0f
             );
 
             // Simpan audio ke circular pre-buffer
@@ -293,8 +287,8 @@ public:
         else {
 
             float threshold = max(
-                350.0f,
-                noiseFloor * 2.0f
+                600.0f,
+                noiseFloor * 3.0f
             );
 
             appendFrame(frame, FRAME_SIZE);
@@ -367,7 +361,7 @@ public:
     silenceFrames = 0;
     speechFrames = 0;
 
-    noiseFloor = 180.0f;
+    noiseFloor = 250.0f;
 
     // Bersihkan pre-buffer agar rekaman sebelumnya
     // tidak tercampur dengan rekaman berikutnya.
@@ -418,7 +412,7 @@ private:
 
     int speechFrames = 0;
 
-    float noiseFloor = 180.0f;
+    float noiseFloor = 250.0f;
 
     // =========================================
     // START RECORDING
