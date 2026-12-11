@@ -9,6 +9,8 @@
 #include "SpeechClient.h"
 #include "LedManager.h"
 #include "SpeakerManager.h"
+#include "OledManager.h"
+#include "RobotState.h"
 
 // =============================================
 // NETWORK CONFIGURATION (no hardcoded credentials / server endpoint)
@@ -28,6 +30,7 @@ AudioManager audioManager;
 SpeechClient speechClient;
 LedManager ledManager;
 SpeakerManager speakerManager;
+OledManager oledManager;
 
 WiFiManager wm;
 WiFiUDP udp;
@@ -152,6 +155,15 @@ void serviceUdpDiscovery() {
     }
 }
 
+// =============================================
+// UNIFIED STATE HELPER
+// =============================================
+
+static void setSystemState(RobotState state) {
+    ledManager.setState(state);
+    oledManager.setState(state);
+}
+
 // Rewrite authority of a server-provided audio_url to the discovered endpoint.
 String resolveAudioUrl(const String& raw) {
 
@@ -208,7 +220,13 @@ void setup() {
     Serial.begin(115200);
 
     ledManager.begin();
-    ledManager.setState(LedManager::STATE_IDLE);
+    ledManager.setState(RobotState::IDLE);
+
+    if (!oledManager.begin()) {
+        Serial.println("OLED initialization failed!");
+    } else {
+        oledManager.setState(RobotState::IDLE);
+    }
 
     speakerManager.begin();
 
@@ -321,7 +339,7 @@ void loop() {
             wasOnline = false;
         }
 
-        ledManager.setState(LedManager::STATE_ERROR);
+        setSystemState(RobotState::ERROR);
         ledManager.update();
         return;
     }
@@ -333,6 +351,32 @@ void loop() {
     // =========================================
 
     ledManager.update();
+
+    // =========================================
+    // 2b. AUTO-TRANSITION: REPLY_NO_AUDIO -> IDLE after ~1500ms
+    // =========================================
+
+    if (oledManager.getState() == RobotState::REPLY_NO_AUDIO) {
+        // The OledManager tracks stateEnterMs internally.
+        // We check elapsed time by comparing with a local timestamp.
+        // Since we can't directly access OledManager's stateEnterMs,
+        // we track it here using a static variable.
+        static uint32_t replyNoAudioEnterMs = 0;
+        static RobotState prevOledState = RobotState::IDLE;
+
+        RobotState currOledState = oledManager.getState();
+        if (prevOledState != currOledState) {
+            if (currOledState == RobotState::REPLY_NO_AUDIO) {
+                replyNoAudioEnterMs = millis();
+            }
+            prevOledState = currOledState;
+        }
+
+        if (currOledState == RobotState::REPLY_NO_AUDIO &&
+            millis() - replyNoAudioEnterMs >= 1500) {
+            setSystemState(RobotState::IDLE);
+        }
+    }
 
     // =========================================
     // 3. PROCESS AUDIO
@@ -348,7 +392,7 @@ void loop() {
 
     if (audioManager.isRecording()) {
         // Audio sedang direkam.
-        ledManager.setState(LedManager::STATE_LISTENING);
+        setSystemState(RobotState::RECORDING);
         return;
     }
 
@@ -361,7 +405,7 @@ void loop() {
         // Rekaman dibatalkan (mis. "Speech too short") atau belum ada
         // rekaman yang siap. Kembalikan LED ke IDLE (biru statis).
         if (!audioManager.isRecording()) {
-            ledManager.setState(LedManager::STATE_IDLE);
+            setSystemState(RobotState::IDLE);
         }
         return;
     }
@@ -372,14 +416,14 @@ void loop() {
 
     if (!(WiFi.status() == WL_CONNECTED && serverDiscovered)) {
 
-        ledManager.setState(LedManager::STATE_ERROR);
+        setSystemState(RobotState::ERROR);
         audioManager.reset();
         return;
     }
 
     speechClient.setServer(serverIP, serverPort, serverDiscovered);
 
-    ledManager.setState(LedManager::STATE_PROCESSING);
+    setSystemState(RobotState::PROCESSING);
 
     Serial.println();
     Serial.println("================================");
@@ -431,7 +475,7 @@ void loop() {
 
                 // Server mengirimkan audio balasan: nyalakan speaker,
                 // jeda mikrofon selama pemutaran untuk mencegah echo loop.
-                ledManager.setState(LedManager::STATE_SPEAKING);
+                setSystemState(RobotState::PLAYING);
 
                 String resolvedUrl = resolveAudioUrl(audioUrl);
 
@@ -451,8 +495,8 @@ void loop() {
 
                 Serial.println("Selesai memutar audio balasan.");
 
-                // Setelah selesai memutar, kembali ke IDLE atau REPLY_BLINK.
-                ledManager.setState(LedManager::STATE_IDLE);
+                // Setelah selesai memutar, kembali ke IDLE.
+                setSystemState(RobotState::IDLE);
 
                 // Baru reset mikrofon setelah speaker selesai,
                 // agar suara speaker tidak ditangkap mikrofon (anti echo).
@@ -460,22 +504,22 @@ void loop() {
 
             } else {
 
-                // Tidak ada audio balasan: perilaku LED lama.
-                ledManager.setState(LedManager::STATE_REPLY_BLINK);
+                // Tidak ada audio balasan: REPLY_NO_AUDIO -> auto-transisi ke IDLE setelah ~1.5s
+                setSystemState(RobotState::REPLY_NO_AUDIO);
             }
             break;
 
         case SpeechClient::SendResult::Ignored:
             Serial.println();
             Serial.println("Server mengabaikan (noise/bukan perintah).");
-            ledManager.setState(LedManager::STATE_IDLE);
+            setSystemState(RobotState::IDLE);
             break;
 
         case SpeechClient::SendResult::Error:
         default:
             Serial.println();
             Serial.println("Transcription failed or HTTP error!");
-            ledManager.setState(LedManager::STATE_ERROR);
+            setSystemState(RobotState::ERROR);
             break;
     }
 

@@ -1,4 +1,3 @@
-
 #ifndef SPEAKER_MANAGER_H
 #define SPEAKER_MANAGER_H
 
@@ -23,7 +22,7 @@ class SpeakerManager {
 public:
 
     SpeakerManager()
-        : volume(0.5f),
+        : volume(0.8f),
           i2sInstalled(false) {}
 
     bool begin() {
