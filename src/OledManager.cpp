@@ -2,9 +2,7 @@
 #include "anim.h"
 
 OledManager::OledManager()
-    : wireLeft(nullptr),
-      wireRight(nullptr),
-      oledLeft(nullptr),
+    : oledLeft(nullptr),
       oledRight(nullptr),
       currentState(RobotState::IDLE),
       lastState(RobotState::IDLE),
@@ -30,52 +28,63 @@ OledManager::~OledManager() {
         delete oledRight;
         oledRight = nullptr;
     }
-    if (wireLeft != nullptr) {
-        delete wireLeft;
-        wireLeft = nullptr;
-    }
-    if (wireRight != nullptr) {
-        delete wireRight;
-        wireRight = nullptr;
-    }
 }
 
 bool OledManager::begin() {
     if (initialized) return true;
 
-    wireLeft = new TwoWire(0);
-    wireRight = new TwoWire(1);
+    // Use global Wire (I2C0) and Wire1 (I2C1) like the working example
+    Wire.begin(OLED_LEFT_SDA, OLED_LEFT_SCL, OLED_I2C_FREQ);
+    Wire1.begin(OLED_RIGHT_SDA, OLED_RIGHT_SCL, OLED_I2C_FREQ);
 
-    if (wireLeft == nullptr || wireRight != nullptr) {
-        Serial.println("Failed to allocate TwoWire objects");
-        return false;
-    }
+    // Small delay for I2C bus stabilization
+    vTaskDelay(pdMS_TO_TICKS(20));
 
-    wireLeft->begin(OLED_LEFT_SDA, OLED_LEFT_SCL, OLED_I2C_FREQ);
-    wireRight->begin(OLED_RIGHT_SDA, OLED_RIGHT_SCL, OLED_I2C_FREQ);
+    // Try both common SH1106 addresses: 0x3C and 0x3D
+    uint8_t addrLeft = OLED_I2C_ADDR;
+    uint8_t addrRight = OLED_I2C_ADDR;
 
-    oledLeft = new Adafruit_SH1106G(OLED_WIDTH, OLED_HEIGHT, wireLeft, -1);
-    oledRight = new Adafruit_SH1106G(OLED_WIDTH, OLED_HEIGHT, wireRight, -1);
+    oledLeft = new Adafruit_SH1106G(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
+    oledRight = new Adafruit_SH1106G(OLED_WIDTH, OLED_HEIGHT, &Wire1, -1);
 
     if (oledLeft == nullptr || oledRight == nullptr) {
         Serial.println("Failed to allocate SH1106G objects");
         return false;
     }
 
-    if (!oledLeft->begin(OLED_I2C_ADDR, true)) {
-        Serial.println("Left OLED (SH1106) init failed");
-        return false;
+    // Left OLED (required)
+    if (!oledLeft->begin(addrLeft, true)) {
+        Serial.printf("Left OLED init failed at 0x%02X, trying 0x3D...\n", addrLeft);
+        addrLeft = 0x3D;
+        if (!oledLeft->begin(addrLeft, true)) {
+            Serial.println("Left OLED (SH1106) init failed at both addresses");
+            return false;
+        }
     }
 
-    if (!oledRight->begin(OLED_I2C_ADDR, true)) {
-        Serial.println("Right OLED (SH1106) init failed");
-        return false;
+    // Right OLED (optional - don't fail if missing)
+    bool rightOledOk = true;
+    if (!oledRight->begin(addrRight, true)) {
+        Serial.printf("Right OLED init failed at 0x%02X, trying 0x3D...\n", addrRight);
+        addrRight = 0x3D;
+        if (!oledRight->begin(addrRight, true)) {
+            Serial.println("Right OLED not found (optional), continuing with left only");
+            delete oledRight;
+            oledRight = nullptr;
+            rightOledOk = false;
+        }
     }
+
+    // Some SH1106 modules need column offset (132 cols, 128 visible)
+    // oledLeft->setColumnOffset(2);  // Uncomment if needed
+    // if (rightOledOk) oledRight->setColumnOffset(2);
 
     oledLeft->clearDisplay();
-    oledRight->clearDisplay();
     oledLeft->display();
-    oledRight->display();
+    if (rightOledOk) {
+        oledRight->clearDisplay();
+        oledRight->display();
+    }
 
     stateMutex = xSemaphoreCreateMutex();
     if (stateMutex == nullptr) {
@@ -83,10 +92,11 @@ bool OledManager::begin() {
         return false;
     }
 
+    // Increased stack to 8KB for GFX + trig math safety
     BaseType_t result = xTaskCreatePinnedToCore(
         taskWrapper,
         "OledTask",
-        4096,
+        8192,
         this,
         1,
         &taskHandle,
@@ -100,7 +110,7 @@ bool OledManager::begin() {
 
     initialized = true;
     stateEnterMs = millis();
-    Serial.println("OledManager initialized (dual SH1106 @ 400kHz, Core 0)");
+    Serial.println("OledManager initialized (dual SH1106 @ 100kHz, Core 0)");
     return true;
 }
 
@@ -147,10 +157,13 @@ void OledManager::taskLoop() {
             elapsedMs = millis() - stateEnterMs;
         }
 
-        if (oledLeft != nullptr && oledRight != nullptr) {
-            EyeAnim::renderEyes(*oledLeft, *oledRight, state, elapsedMs, SH110X_WHITE, SH110X_BLACK);
+        if (oledLeft != nullptr) {
+            Adafruit_GFX& rightDisplay = (oledRight != nullptr) ? *oledRight : *oledLeft;
+            EyeAnim::renderEyes(*oledLeft, rightDisplay, state, elapsedMs, SH110X_WHITE, SH110X_BLACK);
             oledLeft->display();
-            oledRight->display();
+            if (oledRight != nullptr) {
+                oledRight->display();
+            }
         }
 
         vTaskDelay(frameDelay);

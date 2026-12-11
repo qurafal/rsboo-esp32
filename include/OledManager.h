@@ -27,7 +27,7 @@
 #endif
 
 #ifndef OLED_I2C_FREQ
-#define OLED_I2C_FREQ 400000
+#define OLED_I2C_FREQ 100000
 #endif
 
 #ifndef OLED_WIDTH
@@ -61,8 +61,6 @@ private:
     static void taskWrapper(void* pvParameters);
     void taskLoop();
 
-    TwoWire* wireLeft;
-    TwoWire* wireRight;
     Adafruit_SH1106G* oledLeft;
     Adafruit_SH1106G* oledRight;
 
