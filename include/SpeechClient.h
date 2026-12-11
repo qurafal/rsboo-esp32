@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <functional>
 
 class SpeechClient {
 
@@ -19,9 +20,25 @@ public:
         Error         // Wi-Fi putus / HTTP error / JSON gagal -> STATE_ERROR
     };
 
-    // GANTI IP INI DENGAN IPv4 LAPTOP KAMU
-    const char* serverURL =
-        "http://10.45.21.32:8000/transcribe";
+    // Server endpoint supplied at runtime from UDP beacon discovery
+    // (serverIP/serverPort/serverDiscovered in main.cpp). No hardcoded IP/port.
+    IPAddress serverIP_ = IPAddress(0, 0, 0, 0);
+    uint16_t serverPort_ = 0;
+    bool serverDiscovered_ = false;
+
+    // Invoked after any successful HTTP response so main.cpp can refresh
+    // lastBeaconMs (a live response proves the server is still reachable).
+    std::function<void()> onServerReachable = nullptr;
+
+    void setServer(IPAddress ip, uint16_t port, bool discovered) {
+        serverIP_ = ip;
+        serverPort_ = port;
+        serverDiscovered_ = discovered;
+    }
+
+    bool hasServer() const {
+        return serverDiscovered_ && serverPort_ != 0 && serverIP_ != IPAddress(0, 0, 0, 0);
+    }
 
     const char* deviceToken =
         "esp32-local-token";
@@ -44,6 +61,14 @@ public:
             Serial.println("WiFi not connected!");
             return SendResult::Error;
         }
+
+        if (!hasServer()) {
+            Serial.println("Server not discovered!");
+            return SendResult::Error;
+        }
+
+        String serverURL = "http://" + serverIP_.toString() + ":" +
+                           String(serverPort_) + "/transcribe";
 
         if (audio == nullptr || audioSize == 0) {
             Serial.println("Invalid audio data!");
@@ -85,6 +110,8 @@ public:
             Serial.println(response);
 
             if (statusCode == HTTP_CODE_OK) {
+
+                if (onServerReachable) onServerReachable();
 
                 JsonDocument doc;
 

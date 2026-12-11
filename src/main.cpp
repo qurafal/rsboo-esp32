@@ -1,6 +1,8 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiManager.h>
+#include <WiFiUdp.h>
 #include <esp_heap_caps.h>
 
 #include "AudioManager.h"
@@ -9,16 +11,17 @@
 #include "SpeakerManager.h"
 
 // =============================================
-// WIFI CONFIGURATION
+// NETWORK CONFIGURATION (no hardcoded credentials / server endpoint)
 // =============================================
 
-const char* WIFI_SSID = "El";
-const char* WIFI_PASSWORD = "segampang";
-
-const unsigned long WIFI_TIMEOUT = 20000;
+static const char* AP_NAME = "RSBOO-Setup";
+static const uint16_t UDP_DISCOVERY_PORT = 4210;
+static const unsigned long BEACON_TIMEOUT_MS = 15000;
+static const int RESET_PIN = 0; // GPIO 0 = BOOT button, active LOW
+static const unsigned long RESET_HOLD_MS = 3000;
 
 // =============================================
-// OBJECTS
+// OBJECTS & DISCOVERY STATE
 // =============================================
 
 AudioManager audioManager;
@@ -26,55 +29,152 @@ SpeechClient speechClient;
 LedManager ledManager;
 SpeakerManager speakerManager;
 
+WiFiManager wm;
+WiFiUDP udp;
+
+IPAddress serverIP(0, 0, 0, 0);
+uint16_t serverPort = 0;
+bool serverDiscovered = false;
+unsigned long lastBeaconMs = 0;
+bool udpRunning = false;
+
+unsigned long resetPressStartMs = 0;
+bool resetTriggered = false;
+bool bootComplete = false;
+bool wasOnline = false;
+
 // =============================================
-// CONNECT WIFI
+// LONG-PRESS RESET (GPIO 0, >=3000 ms, post-boot only)
 // =============================================
 
-bool connectWiFi() {
+void serviceResetButton() {
 
-    Serial.println();
-    Serial.println("================================");
-    Serial.println(" CONNECTING TO WIFI");
-    Serial.println("================================");
+    if (!bootComplete) return;
 
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
+    if (digitalRead(RESET_PIN) == LOW) {
 
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        if (resetPressStartMs == 0) resetPressStartMs = millis();
 
-    unsigned long startTime = millis();
+        if (!resetTriggered && millis() - resetPressStartMs >= RESET_HOLD_MS) {
 
-    while (WiFi.status() != WL_CONNECTED) {
+            resetTriggered = true;
 
-        delay(500);
-        Serial.print(".");
+            udp.stop();
+            udpRunning = false;
+            serverDiscovered = false;
 
-        if (millis() - startTime >= WIFI_TIMEOUT) {
+            wm.resetSettings();
+            WiFi.disconnect(false, true);
+            wm.startConfigPortal(AP_NAME);
 
-            Serial.println();
-            Serial.println("WiFi connection timeout!");
-
-            WiFi.disconnect();
-            return false;
+            Serial.println("WiFi settings reset - config portal restarted");
         }
+
+    } else {
+
+        resetPressStartMs = 0;
+        resetTriggered = false;
+    }
+}
+
+// =============================================
+// UDP SERVER BEACON DISCOVERY (port 4210)
+// Frame: 0xAA 0x55 0x01 <port BE uint16>
+// =============================================
+
+void serviceUdpDiscovery() {
+
+    if (WiFi.status() == WL_CONNECTED) {
+
+        if (wm.getConfigPortalActive()) {
+            wm.stopConfigPortal();
+        }
+
+        if (!udpRunning) {
+            udp.begin(UDP_DISCOVERY_PORT);
+            udpRunning = true;
+            Serial.println("UDP discovery listening on 4210");
+        }
+
+        int packetSize = udp.parsePacket();
+
+        if (packetSize > 0) {
+
+            bool valid = false;
+
+            if (packetSize == 5) {
+
+                uint8_t buf[5];
+                IPAddress remote = udp.remoteIP();
+
+                if (udp.read(buf, 5) == 5 &&
+                    buf[0] == 0xAA && buf[1] == 0x55 && buf[2] == 0x01) {
+
+                    uint16_t port = (uint16_t)((buf[3] << 8) | buf[4]);
+
+                    if (port != 0) {
+
+                        bool changed = !serverDiscovered ||
+                                       serverIP != remote ||
+                                       serverPort != port;
+
+                        serverIP = remote;
+                        serverPort = port;
+                        serverDiscovered = true;
+                        lastBeaconMs = millis();
+                        valid = true;
+
+                        if (changed) {
+                            Serial.printf("Server discovered: %s:%u\n",
+                                          serverIP.toString().c_str(), serverPort);
+                        }
+                    }
+                }
+            }
+
+            if (!valid) {
+                udp.flush();
+            }
+        }
+
+        if (serverDiscovered && millis() - lastBeaconMs > BEACON_TIMEOUT_MS) {
+            serverDiscovered = false;
+            Serial.println("Server beacon lost - discovery expired");
+        }
+
+    } else if (udpRunning) {
+
+        udp.stop();
+        udpRunning = false;
+        serverDiscovered = false;
+
+        Serial.println("Wi-Fi down - UDP listener stopped");
+    }
+}
+
+// Rewrite authority of a server-provided audio_url to the discovered endpoint.
+String resolveAudioUrl(const String& raw) {
+
+    String authority = serverIP.toString() + ":" + String(serverPort);
+
+    int schemeEnd = raw.indexOf("://");
+
+    if (schemeEnd >= 0) {
+
+        int pathStart = raw.indexOf('/', schemeEnd + 3);
+
+        if (pathStart >= 0) {
+            return raw.substring(0, schemeEnd + 3) + authority + raw.substring(pathStart);
+        }
+
+        return raw.substring(0, schemeEnd + 3) + authority;
     }
 
-    Serial.println();
-    Serial.println("WiFi Connected!");
+    if (raw.startsWith("/")) {
+        return "http://" + authority + raw;
+    }
 
-    Serial.print("SSID: ");
-    Serial.println(WiFi.SSID());
-
-    Serial.print("IP Address: ");
-    Serial.println(WiFi.localIP());
-
-    Serial.print("Signal Strength: ");
-    Serial.print(WiFi.RSSI());
-    Serial.println(" dBm");
-
-    Serial.println("================================");
-
-    return true;
+    return "http://" + authority + "/" + raw;
 }
 
 // =============================================
@@ -106,7 +206,6 @@ bool initializeAudio() {
 void setup() {
 
     Serial.begin(115200);
-    delay(1000);
 
     ledManager.begin();
     ledManager.setState(LedManager::STATE_IDLE);
@@ -142,6 +241,26 @@ void setup() {
 
     Serial.println("=================================");
 
+    // WiFiManager captive portal (non-blocking; serviced via wm.process()).
+    // autoConnect() returns immediately: opens AP ESP32S3-Setup at
+    // 192.168.4.1 when no valid NVS credentials exist, otherwise STA
+    // connection proceeds asynchronously in process().
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+
+    wm.setConfigPortalBlocking(false);
+    wm.setConfigPortalTimeout(0);
+    wm.setBreakAfterConfig(false);
+    wm.setSaveConfigCallback([]() {
+        Serial.println("WiFi credentials saved");
+    });
+
+    speechClient.onServerReachable = []() {
+        lastBeaconMs = millis();
+    };
+
+    wm.autoConnect(AP_NAME);
+
     // Initialize audio
 
     if (!initializeAudio()) {
@@ -153,13 +272,10 @@ void setup() {
         }
     }
 
-    // Connect WiFi
-
-    if (!connectWiFi()) {
-
-        Serial.println("WiFi unavailable.");
-        Serial.println("System will retry in loop.");
-    }
+    // GPIO 0 (BOOT) sampled only after boot completes, so strapping
+    // and download-mode selection at power-on are unaffected.
+    pinMode(RESET_PIN, INPUT_PULLUP);
+    bootComplete = true;
 
     // System ready
 
@@ -183,40 +299,43 @@ void setup() {
 void loop() {
 
     // =========================================
-    // 0. UPDATE LED (non-blocking, tanpa delay)
+    // 0. NON-BLOCKING NETWORK SERVICES
+    // =========================================
+
+    wm.process();
+    serviceResetButton();
+    serviceUdpDiscovery();
+
+    // =========================================
+    // 1. GATE AUDIO ON CONNECTION + DISCOVERY
+    // Skip I2S reads while disconnected/undiscovered so wm.process()
+    // runs at full speed during captive-portal setup.
+    // =========================================
+
+    bool online = (WiFi.status() == WL_CONNECTED && serverDiscovered);
+
+    if (!online) {
+
+        if (wasOnline) {
+            audioManager.reset(); // discard stale recording on drop
+            wasOnline = false;
+        }
+
+        ledManager.setState(LedManager::STATE_ERROR);
+        ledManager.update();
+        return;
+    }
+
+    wasOnline = true;
+
+    // =========================================
+    // 2. UPDATE LED (non-blocking, tanpa delay)
     // =========================================
 
     ledManager.update();
 
     // =========================================
-    // 1. CHECK WIFI
-    // =========================================
-
-    if (WiFi.status() != WL_CONNECTED) {
-
-        Serial.println();
-        Serial.println("WiFi disconnected!");
-
-        ledManager.setState(LedManager::STATE_ERROR);
-
-        if (!connectWiFi()) {
-
-            delay(3000);
-            return;
-        }
-
-        Serial.println("WiFi reconnected!");
-
-        // Buang buffer lama setelah koneksi pulih
-        audioManager.reset();
-
-        ledManager.setState(LedManager::STATE_IDLE);
-
-        Serial.println("Listening for voice...");
-    }
-
-    // =========================================
-    // 2. PROCESS AUDIO
+    // 3. PROCESS AUDIO
     // =========================================
 
     if (!audioManager.isReady()) {
@@ -224,7 +343,7 @@ void loop() {
     }
 
     // =========================================
-    // 3. CHECK RECORDING STATUS
+    // 4. CHECK RECORDING STATUS
     // =========================================
 
     if (audioManager.isRecording()) {
@@ -234,7 +353,7 @@ void loop() {
     }
 
     // =========================================
-    // 4. CHECK AUDIO READY
+    // 5. CHECK AUDIO READY
     // =========================================
 
     if (!audioManager.isReady()) {
@@ -248,8 +367,17 @@ void loop() {
     }
 
     // =========================================
-    // 5. SEND AUDIO TO SERVER
+    // 6. SEND AUDIO TO SERVER (gated)
     // =========================================
+
+    if (!(WiFi.status() == WL_CONNECTED && serverDiscovered)) {
+
+        ledManager.setState(LedManager::STATE_ERROR);
+        audioManager.reset();
+        return;
+    }
+
+    speechClient.setServer(serverIP, serverPort, serverDiscovered);
 
     ledManager.setState(LedManager::STATE_PROCESSING);
 
@@ -280,7 +408,7 @@ void loop() {
     );
 
     // =========================================
-    // 6. HANDLE RESPONSE
+    // 7. HANDLE RESPONSE
     // =========================================
 
     switch (result) {
@@ -305,14 +433,21 @@ void loop() {
                 // jeda mikrofon selama pemutaran untuk mencegah echo loop.
                 ledManager.setState(LedManager::STATE_SPEAKING);
 
+                String resolvedUrl = resolveAudioUrl(audioUrl);
+
                 Serial.println();
                 Serial.println("Memutar audio balasan dari server...");
-                Serial.printf("URL: %s\n", audioUrl.c_str());
+                Serial.printf("URL: %s\n", resolvedUrl.c_str());
 
-                speakerManager.playFromUrl(
-                    audioUrl.c_str(),
+                bool played = speakerManager.playFromUrl(
+                    resolvedUrl.c_str(),
                     speechClient.deviceToken
                 );
+
+                // Live HTTP response proves server reachability (revision 2).
+                if (played) {
+                    lastBeaconMs = millis();
+                }
 
                 Serial.println("Selesai memutar audio balasan.");
 
@@ -345,7 +480,7 @@ void loop() {
     }
 
     // =========================================
-    // 7. RESET AUDIO BUFFER
+    // 8. RESET AUDIO BUFFER
     // =========================================
 
     Serial.println();
@@ -359,6 +494,4 @@ void loop() {
     Serial.println("================================");
 
     Serial.println("Listening for new voice...");
-
-    delay(100);
 }
